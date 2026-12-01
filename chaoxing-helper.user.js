@@ -1,15 +1,15 @@
 // ==UserScript==
-// @name         学习通网课助手（倍速 / 自动播放 / 自动跳节 / PPT自动下滑）
+// @name         学习通网课助手（倍速 / 自动播放 / 自动跳节 / PPT自动下滑 / 防离开）
 // @namespace    yg.cx.helper
-// @version      1.3.0
-// @description  网页版学习通：深层 iframe 接管视频、自定义倍速并锁死防止被改回 1×、暂停后自动续播、播完自动跳下一节、PPT/文档自动下滑翻页、未完成提示自动确定
+// @version      1.4.0
+// @description  网页版学习通：深层 iframe 接管视频、自定义倍速并锁死防止被改回 1×、暂停后自动续播、播完自动跳下一节、PPT/文档自动下滑翻页、未完成提示自动确定、伪装页面常驻可见（可切标签页/最小化）
 // @author       YG
 // @match        *://*.chaoxing.com/*
 // @match        *://*.chaoxing.cn/*
 // @match        *://*.xueyinonline.com/*
 // @match        *://*.edu.cn/*
 // @grant        none
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -33,6 +33,8 @@
     pptInterval: 2500,   // 每次下滑间隔（毫秒）
     pptStep: 0.9,        // 每次下滑 = 可视高度 * 该倍数
     confirmPopups: true, // 「还有任务点未完成，是否继续」自动点确定
+    antiLeave: true,     // 防离开检测：伪装成页面始终可见且聚焦（切标签页 / 最小化继续计时）
+    keepAlive: true,     // 后台保活：Worker 心跳 + 媒体事件双路触发，防止后台计时器被降频
     debug: false         // 控制台调试日志
   };
 
@@ -842,6 +844,178 @@
   }
 
   /* ============================================================
+   * 5.5 防离开 / 最小化：让页面永远「可见且聚焦」
+   *
+   * 学习通（以及它套的那层播放器）判断「你离开了」基本只有三条路：
+   *   A. 读 document.hidden / document.visibilityState / document.hasFocus()
+   *   B. 监听 visibilitychange / blur / pagehide 事件
+   *   C. 内联 onblur / onvisibilitychange 属性
+   * 三条全部伪装掉，切标签页、最小化窗口、切到别的程序都不会被判离开，
+   * 视频也不会被播放器自己暂停（万一被暂停，autoResume 会立刻接回来）。
+   * 逐个同源 iframe realm 都打一遍补丁，播放器在自己的 document 里读也骗得过。
+   * ============================================================ */
+  var SHIELD_EVENTS = {
+    visibilitychange: 1,
+    webkitvisibilitychange: 1,
+    mozvisibilitychange: 1,
+    msvisibilitychange: 1,
+    pagehide: 1,
+    freeze: 1
+  };
+  var SHIELD_DOC_PROPS = [
+    'hidden', 'webkitHidden', 'mozHidden',
+    'visibilityState', 'webkitVisibilityState', 'mozVisibilityState'
+  ];
+  var SHIELD_HANDLER_PROPS = [
+    'onvisibilitychange', 'onwebkitvisibilitychange', 'onmozvisibilitychange',
+    'onblur', 'onfocusout', 'onpagehide', 'onfreeze'
+  ];
+
+  function stopLeaveEvent(e) {
+    try { e.stopImmediatePropagation(); } catch (x) { /* ignore */ }
+    try { e.stopPropagation(); } catch (x) { /* ignore */ }
+  }
+
+  function defFake(proto, name, value) {
+    if (!proto) return;
+    try {
+      if (typeof value === 'function') {
+        Object.defineProperty(proto, name, { configurable: true, get: value, set: function () {} });
+      } else {
+        Object.defineProperty(proto, name, { configurable: true, get: function () { return value; }, set: function () {} });
+      }
+    } catch (e) { /* 内建属性不可配置时放弃，事件层兜底 */ }
+  }
+
+  function shieldRealm(win, depth) {
+    if (!win || depth > 6) return;
+    var doc = null;
+    try { doc = win.document; } catch (e) { return; }
+    if (!doc) return;
+
+    // 用 document 而不是 window 做「已打补丁」的标记：
+    // iframe 同源重载时 window 代理不变、内层 global 会被换掉，按 window 记会漏打。
+    var already = false;
+    try { already = doc.__cxShielded === true; } catch (e) { already = false; }
+
+    if (!already) {
+      try { doc.__cxShielded = true; } catch (e) { /* ignore */ }
+      patchRealm(win, doc);
+    }
+
+    // 子框架每轮都重新扫一遍：iframe 会陆续创建，也可能整页重载换掉 realm
+    var frames = [];
+    try { frames = [].slice.call(doc.querySelectorAll('iframe, frame')); } catch (e) { frames = []; }
+    for (var f = 0; f < frames.length; f++) {
+      var cw = null;
+      try { cw = frames[f].contentWindow; } catch (e) { cw = null; }
+      if (cw) shieldRealm(cw, depth + 1);
+    }
+  }
+
+  function patchRealm(win, doc) {
+    var docProto = null;
+    var winProto = null;
+    var etProto = null;
+    try { docProto = win.Document && win.Document.prototype; } catch (e) { docProto = null; }
+    try { winProto = win.Window && win.Window.prototype; } catch (e) { winProto = null; }
+    try { etProto = win.EventTarget && win.EventTarget.prototype; } catch (e) { etProto = null; }
+
+    // A) 属性层：hidden 恒 false、visibilityState 恒 visible、hasFocus() 恒 true
+    for (var i = 0; i < SHIELD_DOC_PROPS.length; i++) {
+      var p = SHIELD_DOC_PROPS[i];
+      defFake(docProto, p, /State$/.test(p) ? 'visible' : false);
+    }
+    defFake(docProto, 'hasFocus', function () { return function () { return true; }; });
+
+    // C) 内联事件属性：读取永远拿到 null，赋值被吞掉。
+    //    注意 onblur / onvisibilitychange 在 Chrome 里是挂在 window / document **实例自身**的
+    //    访问器（Window.prototype 上查不到），所以实例和原型都要打。
+    var handlerHosts = [docProto, winProto, doc, win];
+    for (var h = 0; h < SHIELD_HANDLER_PROPS.length; h++) {
+      for (var hh = 0; hh < handlerHosts.length; hh++) defFake(handlerHosts[hh], SHIELD_HANDLER_PROPS[h], null);
+    }
+
+    // B) 事件层：先用自己的捕获监听掐掉已经挂上的，再把后续注册直接拒掉
+    var origAdd = null;
+    try { origAdd = etProto && etProto.addEventListener; } catch (e) { origAdd = null; }
+
+    if (origAdd) {
+      var captureStop = function (e) {
+        // 只掐「窗口/文档整体失焦」，输入框自己的 blur 照常工作
+        if (e && e.type === 'blur' && e.target !== win && e.target !== doc) return;
+        stopLeaveEvent(e);
+      };
+      var docEvents = ['visibilitychange', 'webkitvisibilitychange', 'mozvisibilitychange', 'msvisibilitychange', 'pagehide', 'freeze'];
+      // 关键：挂在 window 的捕获阶段。visibilitychange 的 target 是 document，
+      // 事件路径是 window(捕获) → document(目标)，挂在 document 上只能和播放器
+      // 的监听按注册顺序排队（播放器注册得更早，就会先跑到），挂在 window 才能稳抢先。
+      var captureHosts = [win, doc];
+      for (var h2 = 0; h2 < captureHosts.length; h2++) {
+        var host = captureHosts[h2];
+        try { origAdd.call(host, 'blur', captureStop, true); } catch (e) { /* ignore */ }
+        for (var d = 0; d < docEvents.length; d++) {
+          try { origAdd.call(host, docEvents[d], captureStop, true); } catch (e) { /* ignore */ }
+        }
+      }
+
+      if (etProto && !etProto.__cxShielded) {
+        try {
+          etProto.addEventListener = function (type, fn, opt) {
+            if (typeof type === 'string' && SHIELD_EVENTS[type.toLowerCase()] === 1) {
+              log('拦截离开检测监听：' + type);
+              return;
+            }
+            return origAdd.call(this, type, fn, opt);
+          };
+          etProto.__cxShielded = true;
+        } catch (e) { log('事件拦截失败：' + (e && e.message)); }
+      }
+    }
+  }
+
+  function shieldAll() {
+    shieldRealm(window, 0);
+  }
+
+  // 心跳线程：后台标签页里 Chrome 会把 setInterval 降到 1 次/分钟，
+  // 单独开个 Worker 打点，主线程被降频时也能把倍速按回去。
+  var heartbeat = null;
+  function startHeartbeat() {
+    if (heartbeat || !cfg.keepAlive) return;
+    try {
+      var src = 'var t=null;onmessage=function(){if(t)clearInterval(t);t=setInterval(function(){postMessage(1)},1000)};postMessage(1);';
+      var url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+      heartbeat = new Worker(url);
+      heartbeat.onmessage = function () { safe(backgroundTick); };
+      log('后台心跳线程已启动');
+    } catch (e) {
+      heartbeat = null;
+      log('后台心跳线程启动失败（页面 CSP 限制？）：' + (e && e.message));
+    }
+  }
+
+  // 空闲检测兜底：长时间无操作时补一个 mousemove，避免被判「挂机不管」
+  var pulseAt = 0;
+  function activityPulse() {
+    if (!cfg.antiLeave) return;
+    var now = Date.now();
+    if (now - pulseAt < 20000) return;
+    pulseAt = now;
+    if (!anyPlaying()) return;
+    try {
+      var ev = new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: 12, clientY: 12, view: window });
+      (document.body || document.documentElement).dispatchEvent(ev);
+    } catch (e) { /* ignore */ }
+  }
+
+  function backgroundTick() {
+    applySpeed(false);
+    if (cfg.confirmPopups) confirmPopups();
+    if (cfg.antiLeave) shieldAll();
+  }
+
+  /* ============================================================
    * 6. 界面面板（只在顶层窗口创建）
    * ============================================================ */
   var CSS_TEXT = [
@@ -884,6 +1058,7 @@
     '  <label class="cx-check"><input type="checkbox" id="cx-next">视频播完自动跳下一节</label>',
     '  <label class="cx-check"><input type="checkbox" id="cx-ppt">PPT / 文档自动下滑翻页</label>',
     '  <label class="cx-check"><input type="checkbox" id="cx-confirm">未完成提示自动点确定</label>',
+    '  <label class="cx-check"><input type="checkbox" id="cx-anti">防离开 / 最小化检测（后台照常计时）</label>',
     '  <div class="cx-row"><label>下滑间隔</label><input id="cx-pptint" type="number" min="500" max="30000" step="500"><span style="color:#8b93a5;font-size:12px">毫秒</span></div>',
     '  <div class="cx-status" id="cx-status">就绪</div>',
     '</div>'
@@ -914,6 +1089,7 @@
       $('#cx-next').checked = !!cfg.autoNext;
       $('#cx-ppt').checked = !!cfg.pptAuto;
       $('#cx-confirm').checked = !!cfg.confirmPopups;
+      $('#cx-anti').checked = !!cfg.antiLeave;
       $('#cx-pptint').value = String(cfg.pptInterval);
     }
 
@@ -929,6 +1105,8 @@
         if (v.paused && cfg.autoResume) ensurePlay(v);
       }
       applySpeed(true);
+      // 刚打开「防离开」时立刻上伪装，不用等下一轮循环
+      if (cfg.antiLeave) { safe(shieldAll); startHeartbeat(); }
     }
 
     root.querySelector('.cx-ball').addEventListener('click', function () {
@@ -960,6 +1138,7 @@
     $('#cx-next').addEventListener('change', function (e) { cfg.autoNext = e.target.checked; commit(); });
     $('#cx-ppt').addEventListener('change', function (e) { cfg.pptAuto = e.target.checked; commit(); });
     $('#cx-confirm').addEventListener('change', function (e) { cfg.confirmPopups = e.target.checked; commit(); });
+    $('#cx-anti').addEventListener('change', function (e) { cfg.antiLeave = e.target.checked; commit(); });
 
     $('#cx-pptint').addEventListener('change', function (e) {
       var v = Number(e.target.value);
@@ -1006,7 +1185,8 @@
       var real = v.playbackRate;
       var tag = v.__cxHardLocked ? '（已锁死）' : '';
       ui.status('视频 ' + fmtTime(v.currentTime) + ' / ' + fmtTime(v.duration) +
-        ' · ' + (v.paused ? '已暂停' : '播放中') + ' · 实际 ' + num(real) + '×' + tag);
+        ' · ' + (v.paused ? '已暂停' : '播放中') + ' · 实际 ' + num(real) + '×' + tag +
+        (cfg.antiLeave ? ' · 已伪装可见' : ''));
     } else if (v) {
       ui.status('已接管视频元素（等待加载）· 目标 ' + num(cfg.speed) + '×');
     } else if (hasCatalog()) {
@@ -1027,6 +1207,12 @@
     tickN++;
 
     safe(function () { applySpeed(false); });
+
+    // 每轮都补一遍伪装：新冒出来的 iframe realm 也能被覆盖
+    if (cfg.antiLeave) {
+      safe(shieldAll);
+      safe(activityPulse);
+    }
 
     if (IS_TOP) {
       if (tickN % 3 === 0) postChildren({ type: 'cfg', cfg: cfg });
@@ -1050,6 +1236,7 @@
    * 8. 启动
    * ============================================================ */
   function boot() {
+    if (cfg.antiLeave) { safe(shieldAll); startHeartbeat(); }
     if (IS_TOP) {
       safe(mountUI);
     } else {
@@ -1058,6 +1245,14 @@
     setInterval(loop, 1000);
     loop();
     log('已注入：', location.href, IS_TOP ? '(顶层)' : '(子框架)');
+  }
+
+  /* 关键：document-start 阶段就先把「离开检测」拆掉，
+   * 抢在页面自己的播放器脚本注册 visibilitychange / blur 之前上补丁，
+   * 否则那些监听已经进了事件表，事后无法逐个清掉。 */
+  if (cfg.antiLeave) {
+    try { shieldAll(); } catch (e) { /* ignore */ }
+    try { startHeartbeat(); } catch (e) { /* ignore */ }
   }
 
   if (document.readyState === 'loading') {
